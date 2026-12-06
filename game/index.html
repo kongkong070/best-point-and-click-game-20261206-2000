@@ -1,0 +1,1068 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Lantern Keeper's Last Night — a point-and-click adventure</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0f1e; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: grid; place-items: center;
+          background: radial-gradient(120% 120% at 50% 0%, #16233f 0%, #0a0f1e 70%); }
+  canvas { width: min(100vw, calc(100vh * 16 / 9)); height: auto; aspect-ratio: 16 / 9;
+           display: block; border-radius: 10px; box-shadow: 0 24px 80px rgba(0,0,0,.65);
+           touch-action: none; cursor: default; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden;
+            clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="720" tabindex="0"
+    aria-label="The Lantern Keeper's Last Night. Click hotspots to explore, click an inventory item then a hotspot to use it. Press H for a hint."></canvas>
+</div>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+'use strict';
+/* ================================================================
+   THE LANTERN KEEPER'S LAST NIGHT
+   A hand-painted (in code) point-and-click adventure in one file.
+   Mira, apprentice keeper, has one stormy night to relight the
+   lighthouse before the mail ship reaches the rocks.
+   Scenes: keeper's cottage -> cliff path -> lamp room -> dawn.
+   ================================================================ */
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720, FLOOR = 592;          // play area above dialogue+inventory
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');               // deterministic screenshot states
+
+/* ---------- tiny helpers ---------- */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function circ(x, y, r, fill) { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); if (fill) { ctx.fillStyle = fill; ctx.fill(); } }
+function ell(x, y, rx, ry, fill, rot) {
+  ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot || 0, 0, 7);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+}
+function poly(pts, fill) {
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+  ctx.closePath(); if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+}
+function grad(x0, y0, x1, y1, stops) {
+  const g = ctx.createLinearGradient(x0, y0, x1, y1);
+  for (const [o, c] of stops) g.addColorStop(o, c);
+  return g;
+}
+function text(str, x, y, size, color, align, weight, font) {
+  ctx.font = `${weight || 600} ${size}px ${font || 'Georgia, "Times New Roman", serif'}`;
+  ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+function wrapText(str, x, y, maxW, lh, size, color) {
+  ctx.font = `500 ${size}px Georgia, serif`; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = color;
+  const words = str.split(' '); let line = '', yy = y;
+  for (const w of words) {
+    if (ctx.measureText(line + w).width > maxW && line) { ctx.fillText(line, x, yy); yy += lh; line = ''; }
+    line += w + ' ';
+  }
+  if (line) ctx.fillText(line, x, yy);
+  return yy;
+}
+/* deterministic pseudo-random for stars / rain / stonework */
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+
+/* ---------- sound: all synthesised, no assets ---------- */
+let AC = null, muted = false;
+function audio() { if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* silent */ } } return AC; }
+function tone(f, dur, type, vol, slideTo, delay) {
+  if (muted || !audio()) return;
+  const t0 = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'sine'; o.frequency.setValueAtTime(f, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(vol || 0.08, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g).connect(AC.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+}
+const sfx = {
+  click:  () => tone(620, 0.06, 'triangle', 0.05),
+  pickup: () => { tone(660, 0.12, 'triangle', 0.09); tone(990, 0.18, 'triangle', 0.09, null, 0.09); },
+  unlock: () => { tone(220, 0.08, 'square', 0.05); tone(440, 0.14, 'triangle', 0.09, null, 0.1); },
+  pour:   () => tone(300, 0.5, 'sine', 0.06, 140),
+  snip:   () => { tone(1400, 0.05, 'square', 0.04); tone(1100, 0.05, 'square', 0.04, null, 0.09); },
+  match:  () => tone(1800, 0.25, 'sawtooth', 0.025, 300),
+  meow:   () => tone(720, 0.32, 'sine', 0.07, 980),
+  bad:    () => tone(196, 0.18, 'triangle', 0.06, 147),
+  win:    () => [523, 659, 784, 1047].forEach((f, i) => tone(f, 0.55, 'triangle', 0.1, null, i * 0.16)),
+};
+
+/* ---------- game state ---------- */
+const ITEMS = {
+  matches:    { name: 'Matches',      desc: 'A dry box of storm matches. Three left, probably.' },
+  oilcan:     { name: 'Oil can',      desc: 'The lamp-oil can. It sloshes sadly — nearly empty.' },
+  oilfull:    { name: 'Full oil can', desc: 'Full of golden lamp oil. Heavy, in a good way.' },
+  gatekey:    { name: 'Gate key',     desc: 'A brass key, cold from under the blue flowerpot.' },
+  scissors:   { name: 'Wick scissors',desc: 'Small, sharp scissors for trimming a lamp wick.' },
+  crank:      { name: 'Crank handle', desc: 'The lens crank. Someone hid it under the rug. Again.' },
+  moonflower: { name: 'Moonflower',   desc: 'It glows faintly and smells of rain and honey.' },
+};
+let S;
+function freshState() {
+  return {
+    mode: SHOT ? 'play' : 'title', scene: 'cottage',
+    inv: [], selected: null, flags: {}, score: 0, moves: 0, startedAt: Date.now(),
+    mira: { x: 640, tx: 640, dir: 1, walking: false, onArrive: null, scale: 1 },
+    say: null, choices: null, hover: null, mouse: { x: 0, y: 0 },
+    fade: 0, fadeTo: null, endAt: 0, hintPulse: 0, toast: null,
+  };
+}
+S = freshState();
+
+function say(who, line, choices) {
+  S.say = { who, line, at: performance.now() };
+  S.choices = choices || null;
+  document.getElementById('status').textContent = who + ': ' + line;
+}
+function give(item, line) {
+  if (!S.inv.includes(item)) S.inv.push(item);
+  S.score += 10; sfx.pickup();
+  S.toast = { text: '+ ' + ITEMS[item].name, at: performance.now() };
+  if (line) say('Mira', line);
+}
+function has(item) { return S.inv.includes(item); }
+function take(item) { S.inv = S.inv.filter(i => i !== item); if (S.selected === item) S.selected = null; }
+function objective() {
+  const f = S.flags;
+  if (f.won) return 'The ship is safe. Dawn is coming.';
+  if (f.lampLit) return 'Fit the crank and turn the lens!';
+  if (f.wickTrimmed) return 'Light the trimmed wick with a match.';
+  if (f.lampOiled) return 'Trim the charred wick with the scissors.';
+  if (has('oilfull')) return 'Carry the full oil can up to the lamp room.';
+  if (f.gateOpen) return 'Up to the lamp room — the lamp needs oil.';
+  if (has('gatekey')) return 'Unlock the cliff gate with the brass key.';
+  return 'Relight the lighthouse before the mail ship arrives.';
+}
+function hint() {
+  const f = S.flags; sfx.click(); S.hintPulse = performance.now();
+  let h;
+  if (!has('matches') && !f.lampLit) h = 'The matches are on the cottage table. Start there.';
+  else if (!has('oilcan') && !has('oilfull') && !f.lampOiled) h = 'Take the oil can beside the cottage stove.';
+  else if (!has('crank') && !f.crankIn) h = 'Something lumpy is hiding under the cottage rug…';
+  else if (!has('gatekey') && !f.gateOpen) h = 'Keepers always hide the gate key under the blue flowerpot on the cliff path.';
+  else if (!has('scissors') && !f.wickTrimmed) h = 'Wick scissors live in the red toolbox on the cliff path.';
+  else if (has('oilcan')) h = 'Fill the oil can at the barrel on the cliff path — select it, then click the barrel.';
+  else if (!f.gateOpen) h = 'Select the gate key in your inventory, then click the gate.';
+  else if (!f.lampOiled) h = 'In the lamp room: select the full oil can, then click the lamp.';
+  else if (!f.wickTrimmed) h = 'Select the scissors, then click the lamp to trim its wick.';
+  else if (!f.lampLit) h = 'Select the matches, then click the lamp.';
+  else if (!f.crankIn) h = 'Select the crank handle, then click the lens mechanism.';
+  else h = 'Click the lens mechanism and turn!';
+  say('Hint', h);
+}
+
+/* ---------- hotspots: [id, label, x, y, w, h, standX] per scene ---------- */
+const HOTSPOTS = {
+  cottage: [
+    ['table',   'Table with matches', 300, 380, 250, 130, 430],
+    ['stove',   'Stove & oil can',    90, 300, 170, 220, 300],
+    ['drawer',  'Logbook drawer',     760, 360, 210, 150, 820],
+    ['rug',     'Lumpy rug',          480, 520, 330, 62, 640],
+    ['cat',     'Nara the cat',       1010, 400, 150, 120, 960],
+    ['window',  'Storm window',       560, 110, 230, 210, 660],
+    ['painting','Painting of the first keeper', 150, 120, 190, 150, 250],
+    ['door',    'Door to the cliff path →', 1140, 250, 120, 320, 1110],
+  ],
+  cliff: [
+    ['pot',     'Blue flowerpot',     150, 470, 130, 110, 250],
+    ['toolbox', 'Red toolbox',        360, 490, 170, 90, 450],
+    ['barrel',  'Oil barrel',         590, 420, 140, 160, 700],
+    ['flowers', 'Moonflowers',        60, 380, 180, 110, 210],
+    ['sign',    'Weathered signpost', 790, 330, 90, 200, 800],
+    ['gate',    'Iron gate to the lighthouse', 950, 300, 220, 290, 930],
+    ['sea',     'The mail ship',      300, 180, 420, 150, 520],
+    ['back',    '← Cottage door',     0, 300, 90, 290, 130],
+  ],
+  lamp: [
+    ['lamp',    'The great lamp',     500, 210, 280, 300, 640],
+    ['lens',    'Lens mechanism',     820, 330, 200, 210, 850],
+    ['logbook', 'Keeper’s logbook',   180, 400, 200, 120, 320],
+    ['shipwin', 'Window: the ship',   90, 120, 260, 220, 280],
+    ['stairs',  'Stairs down ↓',      1080, 380, 170, 210, 1060],
+  ],
+  end: [],
+};
+function hotspotAt(x, y) {
+  for (const h of HOTSPOTS[S.scene] || []) {
+    if (x >= h[2] && x <= h[2] + h[4] && y >= h[3] && y <= h[3] + h[5]) return h;
+  }
+  return null;
+}
+
+/* ---------- interactions ---------- */
+function goScene(scene, x) {
+  S.fadeTo = { scene, x }; S.fade = 0.001;
+}
+function useWrong(item, thing) {
+  sfx.bad();
+  say('Mira', `Using the ${ITEMS[item].name.toLowerCase()} on ${thing} would make a fine story, but not progress.`);
+}
+function interact(id) {
+  const f = S.flags, item = S.selected;
+  S.moves++;
+  if (S.scene === 'cottage') {
+    if (id === 'table') {
+      if (item) return useWrong(item, 'the table');
+      if (!has('matches') && !f.lampLit) give('matches', 'Storm matches. Dry, thank the tides. Into the pocket they go.');
+      else say('Mira', 'Tea, gone cold. A note in Grandma’s hand: “Oil in the barrel. Scissors in the toolbox. Key under the blue pot. Don’t panic. — G.”');
+    }
+    else if (id === 'stove') {
+      if (item) return useWrong(item, 'the stove');
+      if (!has('oilcan') && !has('oilfull') && !f.lampOiled) give('oilcan', 'The oil can — nearly empty. The barrel on the cliff path will fix that.');
+      else say('Mira', 'The stove ticks as it cools. Outside, the wind is rehearsing something dramatic.');
+    }
+    else if (id === 'drawer') {
+      if (item) return useWrong(item, 'the drawer');
+      f.readLog = true; S.score += 5;
+      say('Logbook', '“Lamp out at dusk. Wick charred — trim before lighting, or it smokes and dies. Crank under the rug where the cat can’t steal it. Ship due by midnight.”');
+    }
+    else if (id === 'rug') {
+      if (item) return useWrong(item, 'the rug');
+      if (!has('crank') && !f.crankIn) give('crank', 'The lens crank! Hidden under the rug, exactly where a cat would never look. Nara looks offended.');
+      else say('Mira', 'Just floorboards now. And one very smug cat hair.');
+    }
+    else if (id === 'cat') {
+      if (item === 'moonflower') {
+        take('moonflower'); f.catGift = true; S.score += 25; sfx.meow();
+        return say('Nara', 'Mrrp! (She accepts the moonflower like tribute, then stares pointedly at the rug, the table, and the door — in that order.)');
+      }
+      if (item) return useWrong(item, 'Nara');
+      sfx.meow();
+      say('Nara', 'Mrow. (Translation: the lamp is out, the ship is coming, and you are the keeper tonight.)', [
+        { label: '“Any advice, Captain?”', fn: () => { sfx.meow(); say('Nara', 'Mrrrow. (Oil, trim, light, turn. In that order. Even a kitten knows.)'); } },
+        { label: '“You hid the crank, didn’t you?”', fn: () => say('Mira', 'She blinks slowly. In cat, that is a full confession and also a compliment.') },
+        { label: 'Scratch her chin', fn: () => { sfx.meow(); S.score += 5; say('Nara', 'Purrrr. (Morale restored. Now go and be a lighthouse.)'); } },
+      ]);
+    }
+    else if (id === 'window') say('Mira', 'Rain, sideways. Out past the rocks, the mail ship’s lantern is getting closer. No pressure.');
+    else if (id === 'painting') say('Mira', 'Great-grandmother Wren, first keeper of this light. She looks like she also hid things under rugs.');
+    else if (id === 'door') { if (item) return useWrong(item, 'the door'); sfx.click(); goScene('cliff', 180); }
+  }
+  else if (S.scene === 'cliff') {
+    if (id === 'pot') {
+      if (item) return useWrong(item, 'the flowerpot');
+      if (!has('gatekey') && !f.gateOpen) give('gatekey', 'Under the blue pot: one brass gate key, exactly where Grandma promised.');
+      else say('Mira', 'A brave little geranium, holding on in the storm. Respect.');
+    }
+    else if (id === 'toolbox') {
+      if (item) return useWrong(item, 'the toolbox');
+      if (!has('scissors') && !f.wickTrimmed) give('scissors', 'Wick scissors, sharp and oiled. Grandma runs a tidy cliff.');
+      else say('Mira', 'Screws, twine, and a sandwich of unknown vintage. I’ll pass.');
+    }
+    else if (id === 'barrel') {
+      if (item === 'oilcan') {
+        take('oilcan'); S.inv.push('oilfull'); S.selected = null; S.score += 15; sfx.pour();
+        say('Mira', 'Glug, glug, glug. A full can of lamp oil, smelling of pennies and purpose.');
+      } else if (item) useWrong(item, 'the barrel');
+      else if (has('oilcan')) say('Mira', 'Lamp oil. Select the oil can below, then click the barrel to fill it.');
+      else if (has('oilfull')) say('Mira', 'My can is already full. The lamp is thirsty, not me.');
+      else say('Mira', 'A barrel of lamp oil. I need the can from beside the cottage stove.');
+    }
+    else if (id === 'flowers') {
+      if (item) return useWrong(item, 'the moonflowers');
+      if (!has('moonflower') && !f.catGift) give('moonflower', 'A moonflower, glowing through the rain. Someone small and whiskered would love this.');
+      else say('Mira', 'They only bloom on storm nights. The cliff is showing off.');
+    }
+    else if (id === 'sign') say('Mira', '“LIGHTHOUSE ↑ · COTTAGE ↓ · ROCKS: MIND THEM.” Sound advice since 1893.');
+    else if (id === 'sea') say('Mira', 'There she is — the mail ship, lantern swinging, making for the harbour mouth. She needs our light to thread the rocks.');
+    else if (id === 'back') { if (item) return useWrong(item, 'the cottage door'); sfx.click(); goScene('cottage', 1080); }
+    else if (id === 'gate') {
+      if (!f.gateOpen) {
+        if (item === 'gatekey') {
+          take('gatekey'); f.gateOpen = true; S.score += 15; sfx.unlock();
+          say('Mira', 'Click, groan, swing. The way to the lighthouse is open.');
+        } else if (item) useWrong(item, 'the gate');
+        else { sfx.bad(); say('Mira', 'Locked fast. The brass gate key should be under the blue flowerpot, back along the path.'); }
+      } else if (item) useWrong(item, 'the open gate');
+      else { sfx.click(); goScene('lamp', 1040); }
+    }
+  }
+  else if (S.scene === 'lamp') {
+    if (id === 'lamp') {
+      if (f.lampLit) return say('Mira', 'It burns steady and gold. Now the lens must turn, or the light just sits here looking pretty.');
+      if (item === 'oilfull') {
+        take('oilfull'); f.lampOiled = true; S.score += 15; sfx.pour();
+        say('Mira', 'Oil in. The reservoir gauge climbs to FULL. Next: that charred wick needs trimming.');
+      } else if (item === 'scissors') {
+        if (!f.lampOiled) { sfx.bad(); say('Mira', 'Trimming a dry lamp first would waste the wick. Oil first — Grandma’s logbook was very clear.'); }
+        else { f.wickTrimmed = true; S.score += 15; sfx.snip(); say('Mira', 'Snip, snip. A clean, even wick. Now — a match, and steady hands.'); }
+      } else if (item === 'matches') {
+        if (!f.lampOiled) { sfx.bad(); say('Mira', 'Lighting an empty lamp would just perfume the room with failure. Oil first.'); }
+        else if (!f.wickTrimmed) { sfx.bad(); say('Mira', 'The charred wick would smoke and die. Trim it with the scissors first.'); }
+        else {
+          f.lampLit = true; S.score += 25; sfx.match();
+          say('Mira', 'It catches! Gold light floods the lamp room. Now fit the crank and turn the lens!');
+        }
+      } else if (item) useWrong(item, 'the lamp');
+      else if (!f.lampOiled) say('Mira', 'The great lamp, cold and empty. It needs oil from the cliff barrel, in the can from the cottage.');
+      else if (!f.wickTrimmed) say('Mira', 'Oiled and ready, but the wick is a charred mess. Scissors, from the red toolbox.');
+      else say('Mira', 'Oiled, trimmed, waiting. One storm match will do it.');
+    }
+    else if (id === 'lens') {
+      if (item === 'crank') {
+        take('crank'); f.crankIn = true; S.score += 15; sfx.unlock();
+        say('Mira', 'The crank seats with a satisfying clunk.' + (f.lampLit ? ' Now turn it!' : ' Light the lamp, then turn.'));
+      } else if (item) useWrong(item, 'the lens mechanism');
+      else if (!f.crankIn) say('Mira', 'The lens mechanism, missing its crank handle. Someone hid it somewhere soft. A rug, perhaps.');
+      else if (!f.lampLit) say('Mira', 'Crank ready, lamp dark. Oil, trim, light — then we turn.');
+      else winGame();
+    }
+    else if (id === 'logbook') say('Logbook', '“Keeper’s order of work: OIL the lamp, TRIM the wick, LIGHT it, TURN the lens. Skip a step and the sea notices.”');
+    else if (id === 'shipwin') say('Mira', 'The mail ship, close now — I can see her lantern dip between the waves. Hurry, Mira.');
+    else if (id === 'stairs') { if (item) return useWrong(item, 'the stairs'); sfx.click(); goScene('cliff', 1000); }
+  }
+}
+function winGame() {
+  S.flags.won = true; S.score += 50; sfx.win();
+  say('Mira', 'Turn… turn… YES! The beam sweeps out over the water — and the ship answers with her horn!');
+  setTimeout(() => { S.mode = 'end'; S.scene = 'end'; S.endAt = Date.now(); }, SHOT ? 0 : 2600);
+}
+
+/* ---------- input ---------- */
+function toGame(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+const INV_Y = 652, INV_H = 56;
+function invSlotAt(x, y) {
+  if (y < INV_Y || y > INV_Y + INV_H) return -1;
+  const startX = 724, slot = 72;
+  const i = Math.floor((x - startX) / slot);
+  return (i >= 0 && i < S.inv.length && x - startX - i * slot < 64) ? i : -1;
+}
+function choiceRects() {
+  if (!S.choices) return [];
+  return S.choices.map((c, i) => ({ x: 330, y: 428 + i * 46, w: 620, h: 38, c }));
+}
+cv.addEventListener('pointermove', e => {
+  S.mouse = toGame(e);
+  S.hover = (S.mode === 'play') ? hotspotAt(S.mouse.x, S.mouse.y) : null;
+  cv.style.cursor = S.hover || invSlotAt(S.mouse.x, S.mouse.y) >= 0 ? 'pointer' : 'default';
+});
+cv.addEventListener('pointerdown', e => {
+  audio(); if (AC && AC.state === 'suspended') AC.resume();
+  const p = toGame(e); S.mouse = p;
+  if (S.mode === 'title') {
+    if (p.x > 490 && p.x < 790 && p.y > 470 && p.y < 536) {
+      S.mode = 'play'; sfx.pickup();
+      say('Mira', 'The lamp’s out, the storm’s up, and the mail ship is coming. Right. Keeper’s work: oil, trim, light, turn.');
+    }
+    return;
+  }
+  if (S.mode === 'end') {
+    if (p.x > 490 && p.x < 790 && p.y > 560 && p.y < 622) { const keep = S.mode; S = freshState(); S.mode = 'play'; say('Mira', 'Another stormy night, then. Oil, trim, light, turn.'); }
+    return;
+  }
+  if (S.mode !== 'play' || S.fadeTo) return;
+  /* dialogue choices first */
+  for (const r of choiceRects()) {
+    if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) { S.choices = null; r.c.fn(); return; }
+  }
+  if (S.choices) return;                       // must pick a reply
+  /* hint / mute buttons */
+  if (p.x > 1136 && p.x < 1216 && p.y > 14 && p.y < 54) return hint();
+  if (p.x > 1224 && p.x < 1266 && p.y > 14 && p.y < 54) { muted = !muted; return; }
+  /* inventory */
+  const slot = invSlotAt(p.x, p.y);
+  if (slot >= 0) {
+    const it = S.inv[slot];
+    if (S.selected === it) { S.selected = null; say('Mira', ITEMS[it].desc); }
+    else { S.selected = it; sfx.click(); say('Mira', ITEMS[it].name + ' selected. Now click where to use it.'); }
+    return;
+  }
+  if (p.y > FLOOR) return;
+  const h = hotspotAt(p.x, p.y);
+  const standX = h ? h[6] : clamp(p.x, 70, 1210);
+  S.mira.tx = standX;
+  if (h && Math.abs(standX - S.mira.x) <= 3) { interact(h[0]); return; }  // already there
+  S.mira.onArrive = h ? () => interact(h[0]) : null;
+  if (!h && S.selected) { S.selected = null; }
+});
+window.addEventListener('keydown', e => {
+  if (S.mode === 'title' && (e.key === 'Enter' || e.key === ' ')) { S.mode = 'play'; say('Mira', 'The lamp’s out, the storm’s up, and the mail ship is coming. Right. Keeper’s work: oil, trim, light, turn.'); return; }
+  if (S.mode !== 'play') return;
+  if (e.key === 'h' || e.key === 'H') hint();
+  else if (e.key === 'Escape') S.selected = null;
+  else if (e.key === 'm' || e.key === 'M') muted = !muted;
+  else if (/^[1-9]$/.test(e.key)) { const it = S.inv[+e.key - 1]; if (it) S.selected = S.selected === it ? null : it; }
+  else if (e.key === 'ArrowLeft' || e.key === 'a') { S.mira.tx = clamp(S.mira.x - 160, 70, 1210); S.mira.onArrive = null; }
+  else if (e.key === 'ArrowRight' || e.key === 'd') { S.mira.tx = clamp(S.mira.x + 160, 70, 1210); S.mira.onArrive = null; }
+});
+
+/* ================================================================
+   PAINTING — every scene drawn in code, animated with time t (s)
+   ================================================================ */
+function skyNight(t, horizon) {
+  ctx.fillStyle = grad(0, 0, 0, horizon, [[0, '#0b1530'], [0.55, '#1b2c52'], [1, '#33507e']]);
+  ctx.fillRect(0, 0, W, horizon);
+  const r = rng(42);
+  for (let i = 0; i < 140; i++) {
+    const x = r() * W, y = r() * horizon * 0.85, tw = 0.35 + 0.65 * Math.abs(Math.sin(t * 1.3 + i));
+    ctx.globalAlpha = tw * (1 - y / horizon); circ(x, y, r() * 1.6 + 0.4, '#dfe9ff');
+  }
+  ctx.globalAlpha = 1;
+  /* moon + halo */
+  const mg = ctx.createRadialGradient(1120, 92, 10, 1120, 92, 130);
+  mg.addColorStop(0, 'rgba(240,244,255,.55)'); mg.addColorStop(1, 'rgba(240,244,255,0)');
+  ctx.fillStyle = mg; ctx.fillRect(970, -60, 320, 320);
+  circ(1120, 92, 40, '#eef2ff'); circ(1104, 80, 7, '#d4dbee'); circ(1136, 106, 5, '#d4dbee'); circ(1128, 72, 4, '#dbe3f4');
+  /* drifting storm clouds */
+  ctx.fillStyle = 'rgba(16,24,48,.75)';
+  for (let i = 0; i < 6; i++) {
+    const cx = ((i * 260 + t * (14 + i * 4)) % (W + 360)) - 180, cy = 46 + (i % 3) * 44;
+    ell(cx, cy, 150, 30); ell(cx + 90, cy + 12, 110, 24); ell(cx - 100, cy + 14, 100, 22);
+  }
+}
+function sea(t, y0, y1, shipX) {
+  ctx.fillStyle = grad(0, y0, 0, y1, [[0, '#1d3a63'], [1, '#0d2038']]);
+  ctx.fillRect(0, y0, W, y1 - y0);
+  ctx.strokeStyle = 'rgba(170,205,255,.35)'; ctx.lineWidth = 2;
+  const r = rng(7);
+  for (let i = 0; i < 46; i++) {
+    const y = y0 + 8 + r() * (y1 - y0 - 16), len = 26 + r() * 70;
+    const x = (r() * W + Math.sin(t * 0.9 + i * 1.7) * 14 + W) % W;
+    ctx.globalAlpha = 0.25 + 0.5 * Math.abs(Math.sin(t + i));
+    ctx.beginPath(); ctx.moveTo(x, y);
+    ctx.quadraticCurveTo(x + len / 2, y - 4, x + len, y); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  if (shipX !== null && shipX !== undefined) drawShip(shipX, y0 + 46 + Math.sin(t * 1.4) * 5, t);
+}
+function drawShip(x, y, t) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.sin(t * 1.4) * 0.045);
+  poly([[-72, 0], [72, 0], [52, 30], [-50, 30]], '#2a1c14');
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(-72, -8, 144, 10);
+  ctx.strokeStyle = '#1c130c'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(-6, -8); ctx.lineTo(-6, -104); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(38, -8); ctx.lineTo(38, -82); ctx.stroke();
+  poly([[-2, -100], [-2, -16], [44, -16]], 'rgba(238,230,214,.92)');
+  poly([[-10, -96], [-10, -18], [-52, -18]], 'rgba(226,216,196,.85)');
+  const lg = ctx.createRadialGradient(58, -34, 2, 58, -34, 46);
+  lg.addColorStop(0, 'rgba(255,196,86,.95)'); lg.addColorStop(1, 'rgba(255,196,86,0)');
+  ctx.fillStyle = lg; ctx.fillRect(8, -84, 100, 100);
+  circ(58, -34, 6, '#ffd98a');
+  ctx.restore();
+}
+function rain(t, n, alpha) {
+  ctx.strokeStyle = `rgba(180,205,240,${alpha})`; ctx.lineWidth = 1.4;
+  const r = rng(99); ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = (r() * (W + 200) + t * 260) % (W + 200) - 100;
+    const y = (r() * FLOOR + t * 620) % FLOOR;
+    ctx.moveTo(x, y); ctx.lineTo(x - 7, y + 22);
+  }
+  ctx.stroke();
+}
+function drawMira(t) {
+  const m = S.mira, walking = Math.abs(m.tx - m.x) > 4;
+  const bob = walking ? Math.abs(Math.sin(t * 11)) * 5 : Math.sin(t * 2) * 1.6;
+  const x = m.x, groundY = FLOOR + 6, s = m.scale;
+  ell(x, groundY + 4, 44 * s, 9, 'rgba(0,0,0,.35)');
+  ctx.save(); ctx.translate(x, groundY - bob); ctx.scale(m.dir * s, s);
+  const legSwing = walking ? Math.sin(t * 11) * 16 : 0;
+  /* boots + legs */
+  ctx.strokeStyle = '#26324e'; ctx.lineWidth = 13; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-6, -78); ctx.lineTo(-6 + legSwing, -8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(10, -78); ctx.lineTo(10 - legSwing, -8); ctx.stroke();
+  ctx.fillStyle = '#5a3a22';
+  rr(-20 + legSwing, -14, 26, 12, 5); ctx.fill();
+  rr(-2 - legSwing, -14, 26, 12, 5); ctx.fill();
+  /* coat */
+  poly([[-30, -66], [-24, -168], [26, -168], [34, -66], [16, -54], [-14, -54]], '#14666b');
+  poly([[-24, -168], [26, -168], [30, -120], [-28, -120]], '#187a80');
+  ctx.fillStyle = '#0e4c50'; ctx.fillRect(-27, -104, 58, 9);          // belt
+  circ(2, -99, 5, '#e8b64c');
+  circ(4, -140, 4, '#f2d492'); circ(4, -122, 4, '#f2d492');           // buttons
+  /* back arm */
+  ctx.strokeStyle = '#0f565c'; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(-18, -156); ctx.lineTo(-34, -96 + (walking ? -legSwing * 0.5 : 0)); ctx.stroke();
+  /* head, hair, face */
+  circ(4, -196, 27, '#f2c49b');
+  ctx.beginPath(); ctx.arc(1, -204, 27, Math.PI * 0.92, Math.PI * 2.02); ctx.fillStyle = '#4a2c17'; ctx.fill();
+  circ(-20, -228, 12, '#4a2c17');                                      // bun
+  poly([[-25, -214], [8, -226], [29, -216], [27, -206], [6, -212], [-14, -208], [-25, -204]], '#5a371d');
+  poly([[-26, -212], [-18, -212], [-16, -176], [-27, -172]], '#4a2c17'); // side lock
+  circ(15, -194, 3.2, '#26221f');                                      // eye
+  ctx.strokeStyle = '#a86a44'; ctx.lineWidth = 2.4;
+  ctx.beginPath(); ctx.arc(16, -182, 7, 0.15, 1.5); ctx.stroke();      // smile
+  ell(22, -184, 6, 4, 'rgba(232,120,100,.45)');                        // cheek
+  /* scarf, fluttering */
+  const fl = Math.sin(t * 6) * 6;
+  poly([[-16, -172], [24, -172], [20, -156], [-12, -156]], '#c73e3a');
+  poly([[-14, -160], [-44, -146 + fl], [-40, -128 + fl], [-10, -144]], '#b23430');
+  /* front arm holding lantern */
+  ctx.strokeStyle = '#187a80'; ctx.lineWidth = 12;
+  ctx.beginPath(); ctx.moveTo(20, -156); ctx.lineTo(46, -112); ctx.stroke();
+  circ(47, -110, 7, '#f2c49b');
+  const lx = 52, ly = -86 + Math.sin(t * 3.2) * 3;
+  const lg = ctx.createRadialGradient(lx, ly, 4, lx, ly, 120);
+  lg.addColorStop(0, 'rgba(255,205,110,.75)'); lg.addColorStop(1, 'rgba(255,205,110,0)');
+  ctx.fillStyle = lg; ctx.fillRect(lx - 120, ly - 120, 240, 240);
+  ctx.strokeStyle = '#2c2c34'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(47, -110); ctx.lineTo(lx, ly - 22); ctx.stroke();
+  rr(lx - 13, ly - 22, 26, 38, 5); ctx.fillStyle = '#33333e'; ctx.fill();
+  rr(lx - 9, ly - 17, 18, 27, 4); ctx.fillStyle = '#ffd98a'; ctx.fill();
+  ell(lx, ly - 3, 5, 9, '#fff3cf');
+  ctx.restore();
+}
+function drawCat(x, y, t, scale) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale || 1, scale || 1);
+  const tail = Math.sin(t * 2.4) * 10;
+  ctx.strokeStyle = '#33313d'; ctx.lineWidth = 11; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(34, -8); ctx.quadraticCurveTo(72, -14, 66, -52 + tail); ctx.stroke();
+  ell(0, -26, 46, 34, '#3d3a4a');                                      // body
+  ell(-6, -18, 30, 20, '#4a4659');
+  circ(-30, -62, 26, '#3d3a4a');                                       // head
+  poly([[-50, -80], [-44, -104], [-30, -84]], '#3d3a4a');              // ears
+  poly([[-22, -86], [-12, -106], [-4, -82]], '#3d3a4a');
+  poly([[-46, -84], [-43, -96], [-35, -85]], '#c98a94');
+  const blink = (t % 4.2) > 4.0;
+  if (blink) { ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(-44, -62); ctx.lineTo(-34, -62); ctx.moveTo(-24, -62); ctx.lineTo(-14, -62); ctx.stroke(); }
+  else { ell(-39, -62, 4.5, 6.5, '#ffd98a'); ell(-19, -62, 4.5, 6.5, '#ffd98a');
+         ell(-39, -62, 1.6, 5, '#1c1a22'); ell(-19, -62, 1.6, 5, '#1c1a22'); }
+  poly([[-32, -52], [-26, -52], [-29, -47]], '#c98a94');
+  ctx.strokeStyle = 'rgba(240,240,250,.55)'; ctx.lineWidth = 1.4;
+  for (const dy of [-4, 0, 4]) {
+    ctx.beginPath(); ctx.moveTo(-52, -50 + dy); ctx.lineTo(-76, -52 + dy * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-8, -50 + dy); ctx.lineTo(14, -52 + dy * 2); ctx.stroke();
+  }
+  ell(-26, -2, 15, 7, '#33313d'); ell(16, -2, 15, 7, '#33313d');       // paws
+  if (S.flags.catGift) { circ(-62, -14, 9, '#bfe3ff'); circ(-62, -14, 4, '#fff'); }
+  ctx.restore();
+}
+
+/* ----- scene: cottage ----- */
+function sceneCottage(t) {
+  ctx.fillStyle = grad(0, 0, 0, H, [[0, '#4a3421'], [0.7, '#5d4128'], [1, '#3c2a18']]);
+  ctx.fillRect(0, 0, W, FLOOR);
+  ctx.strokeStyle = 'rgba(0,0,0,.22)'; ctx.lineWidth = 3;              // wall planks
+  for (let x = 60; x < W; x += 92) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 470); ctx.stroke(); }
+  ctx.fillStyle = '#6e4e2e'; ctx.fillRect(0, 462, W, 12);
+  ctx.fillStyle = grad(0, 474, 0, FLOOR, [[0, '#7a5836'], [1, '#54391f']]);
+  ctx.fillRect(0, 474, W, FLOOR - 474);
+  ctx.strokeStyle = 'rgba(0,0,0,.25)';
+  for (let x = -40; x < W; x += 130) { ctx.beginPath(); ctx.moveTo(x, FLOOR); ctx.lineTo(x + 60, 474); ctx.stroke(); }
+  /* warm room glow */
+  const wg = ctx.createRadialGradient(640, 300, 60, 640, 300, 760);
+  wg.addColorStop(0, 'rgba(255,190,100,.20)'); wg.addColorStop(1, 'rgba(255,190,100,0)');
+  ctx.fillStyle = wg; ctx.fillRect(0, 0, W, FLOOR);
+  /* window with storm + distant ship */
+  rr(566, 116, 218, 198, 10); ctx.fillStyle = '#2c1d10'; ctx.fill();
+  ctx.save(); rr(578, 128, 194, 174, 6); ctx.clip();
+  skyNight(t, 302); sea(t, 238, 302, 668);
+  rain(t, 26, 0.5); ctx.restore();
+  ctx.strokeStyle = '#2c1d10'; ctx.lineWidth = 9;
+  ctx.beginPath(); ctx.moveTo(675, 128); ctx.lineTo(675, 302); ctx.moveTo(578, 215); ctx.lineTo(772, 215); ctx.stroke();
+  poly([[560, 108], [600, 108], [588, 330], [556, 330]], '#8c3b34');    // curtains
+  poly([[750, 108], [790, 108], [794, 330], [762, 330]], '#8c3b34');
+  /* painting */
+  rr(156, 126, 178, 138, 6); ctx.fillStyle = '#8a6a34'; ctx.fill();
+  ctx.save(); rr(166, 136, 158, 118, 4); ctx.clip();
+  ctx.fillStyle = grad(0, 136, 0, 254, [[0, '#274a73'], [1, '#12263f']]); ctx.fillRect(166, 136, 158, 118);
+  poly([[196, 254], [216, 160], [238, 160], [252, 254]], '#e8e2d2');
+  ctx.fillStyle = '#c73e3a'; ctx.fillRect(210, 196, 34, 16);
+  circ(227, 152, 12, '#ffd98a');
+  poly([[239, 146], [318, 122], [318, 182]], 'rgba(255,217,138,.4)');
+  ctx.fillStyle = '#16324f'; ctx.fillRect(166, 238, 158, 16);
+  ctx.strokeStyle = 'rgba(170,205,255,.6)'; ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.moveTo(178 + i * 36, 246); ctx.lineTo(202 + i * 36, 246); ctx.stroke(); }
+  ctx.restore();
+  /* stove with fire */
+  rr(108, 330, 128, 190, 14); ctx.fillStyle = '#26262e'; ctx.fill();
+  ctx.fillStyle = '#33333e'; ctx.fillRect(96, 316, 152, 20);
+  ctx.fillStyle = '#1b1b21'; ctx.fillRect(150, 210, 42, 110);
+  rr(132, 392, 80, 86, 34); ctx.fillStyle = '#15100c'; ctx.fill();
+  const fl = 1 + Math.sin(t * 13) * 0.12 + Math.sin(t * 29) * 0.06;
+  ell(172, 452, 26, 30 * fl, '#e8732a'); ell(172, 458, 16, 20 * fl, '#f7b733'); ell(172, 464, 8, 11 * fl, '#ffe9a8');
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(140, 472, 64, 10);
+  const fg = ctx.createRadialGradient(172, 435, 8, 172, 435, 190);
+  fg.addColorStop(0, 'rgba(255,160,70,.4)'); fg.addColorStop(1, 'rgba(255,160,70,0)');
+  ctx.fillStyle = fg; ctx.fillRect(0, 240, 380, 360);
+  ell(172, 300, 34, 12, '#3d3d48'); circ(196, 286, 9, '#3d3d48');      // kettle
+  if (!has('oilcan') && !has('oilfull') && !S.flags.lampOiled) drawItemIcon('oilcan', 262, 500, 1.15);
+  /* table + matches + note */
+  ctx.fillStyle = '#6e4a26'; ctx.fillRect(300, 452, 250, 18);
+  ctx.fillStyle = '#573a1d'; ctx.fillRect(318, 470, 16, 92); ctx.fillRect(516, 470, 16, 92);
+  poly([[312, 452], [538, 452], [522, 410], [330, 410]], '#a34a42');   // cloth
+  ell(392, 432, 26, 9, '#e8e2d2'); circ(392, 428, 12, '#7a4a2a');      // tea cup
+  rr(452, 420, 62, 34, 3); ctx.fillStyle = '#efe6cf'; ctx.fill();      // note
+  ctx.strokeStyle = '#9a8a6a'; ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.moveTo(460, 430 + i * 8); ctx.lineTo(506, 430 + i * 8); ctx.stroke(); }
+  if (!has('matches') && !S.flags.lampLit) drawItemIcon('matches', 340, 424, 1.1);
+  /* drawer cabinet + logbook */
+  rr(766, 384, 198, 168, 8); ctx.fillStyle = '#5d3f22'; ctx.fill();
+  for (let i = 0; i < 3; i++) {
+    rr(782, 398 + i * 50, 166, 40, 5); ctx.fillStyle = '#6e4a26'; ctx.fill();
+    circ(865, 418 + i * 50, 7, '#c9a24c');
+  }
+  rr(812, 348, 104, 36, 4); ctx.fillStyle = '#274a63'; ctx.fill();     // logbook
+  ctx.fillStyle = '#efe6cf'; ctx.fillRect(820, 354, 88, 24);
+  text('LOG', 864, 367, 15, '#274a63', 'center', 700);
+  /* rug (lumpy until crank taken) */
+  ell(645, 556, 185, 34, '#7d3535'); ell(645, 556, 150, 25, '#96504a'); ell(645, 556, 105, 16, '#7d3535');
+  if (!has('crank') && !S.flags.crankIn) ell(700, 548, 42, 13, 'rgba(0,0,0,.28)');
+  /* cat on cushion */
+  ell(1082, 516, 84, 22, '#31556e'); ell(1082, 508, 74, 18, '#3d6a88');
+  drawCat(1082, 506, t, 1.05);
+  /* door */
+  rr(1152, 256, 104, 316, 8); ctx.fillStyle = '#4a3220'; ctx.fill();
+  rr(1164, 272, 80, 128, 6); ctx.fillStyle = '#5d4128'; ctx.fill();
+  rr(1164, 416, 80, 128, 6); ctx.fillStyle = '#5d4128'; ctx.fill();
+  circ(1178, 414, 8, '#c9a24c');
+  text('→', 1204, 232, 34, '#ffd98a', 'center', 700);
+  /* hanging lamp */
+  ctx.strokeStyle = '#2c1d10'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(430, 0); ctx.lineTo(430, 74); ctx.stroke();
+  poly([[398, 108], [462, 108], [446, 74], [414, 74]], '#274a63');
+  const hg = ctx.createRadialGradient(430, 116, 4, 430, 116, 170);
+  hg.addColorStop(0, 'rgba(255,214,140,.65)'); hg.addColorStop(1, 'rgba(255,214,140,0)');
+  ctx.fillStyle = hg; ctx.fillRect(250, -40, 360, 320);
+  circ(430, 112, 11, '#ffe9a8');
+}
+
+/* ----- scene: cliff path ----- */
+function sceneCliff(t) {
+  skyNight(t, 330);
+  sea(t, 318, 470, 520);
+  /* rocks in the sea */
+  poly([[330, 452], [392, 398], [448, 452]], '#1c2739');
+  poly([[700, 462], [748, 420], [798, 462]], '#1c2739');
+  ctx.strokeStyle = 'rgba(230,242,255,.7)'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(392, 452, 58, 0.15, Math.PI - 0.4); ctx.stroke();
+  /* cliff ground */
+  poly([[0, 470], [420, 448], [900, 462], [1280, 440], [1280, FLOOR], [0, FLOOR]], '#2e4034');
+  poly([[0, 520], [1280, 496], [1280, FLOOR], [0, FLOOR]], '#243528');
+  const r = rng(31); ctx.fillStyle = 'rgba(140,190,140,.5)';
+  for (let i = 0; i < 90; i++) { const x = r() * W, y = 462 + r() * 124; ctx.fillRect(x, y, 3, 7 + r() * 6); }
+  /* stone path */
+  for (let i = 0; i < 9; i++) ell(120 + i * 128, 560 - (i % 2) * 12, 52, 15, i % 2 ? '#5a6570' : '#68737e');
+  /* cottage edge (left) */
+  ctx.fillStyle = '#4a3421'; ctx.fillRect(0, 300, 86, 292);
+  poly([[-10, 306], [104, 306], [46, 238]], '#6e3a30');
+  rr(18, 356, 52, 74, 5); ctx.fillStyle = '#ffd98a'; ctx.fill();
+  ctx.strokeStyle = '#2c1d10'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(44, 356); ctx.lineTo(44, 430); ctx.moveTo(18, 393); ctx.lineTo(70, 393); ctx.stroke();
+  text('←', 44, 272, 30, '#ffd98a', 'center', 700);
+  /* moonflowers */
+  for (let i = 0; i < 7; i++) {
+    const x = 96 + i * 24, y = 486 - (i % 3) * 16, sway = Math.sin(t * 2 + i) * 4;
+    ctx.strokeStyle = '#3f6b4a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(x, 520); ctx.quadraticCurveTo(x + sway, y + 18, x + sway, y); ctx.stroke();
+    const fg = ctx.createRadialGradient(x + sway, y, 2, x + sway, y, 30);
+    fg.addColorStop(0, 'rgba(170,215,255,.8)'); fg.addColorStop(1, 'rgba(170,215,255,0)');
+    ctx.fillStyle = fg; ctx.fillRect(x + sway - 30, y - 30, 60, 60);
+    for (let p = 0; p < 5; p++) { const a = p / 5 * Math.PI * 2 + t * 0.2;
+      ell(x + sway + Math.cos(a) * 8, y + Math.sin(a) * 8, 7, 5, '#cfe6ff', a); }
+    circ(x + sway, y, 4, '#fff6d8');
+  }
+  /* blue flowerpot */
+  poly([[176, 508], [258, 508], [244, 576], [190, 576]], '#2f6db3');
+  ctx.fillStyle = '#3d84cc'; ctx.fillRect(168, 492, 98, 20);
+  circ(196, 478, 13, '#c73e3a'); circ(228, 470, 15, '#d8544e'); circ(214, 488, 11, '#e8736a');
+  ell(186, 492, 14, 7, '#3f6b4a', -0.5); ell(244, 492, 14, 7, '#3f6b4a', 0.5);
+  /* red toolbox */
+  rr(372, 516, 150, 62, 9); ctx.fillStyle = '#b23430'; ctx.fill();
+  rr(372, 500, 150, 26, 9); ctx.fillStyle = '#c73e3a'; ctx.fill();
+  ctx.strokeStyle = '#7d2320'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.arc(447, 502, 30, Math.PI, 0); ctx.stroke();
+  rr(430, 522, 34, 22, 4); ctx.fillStyle = '#e8b64c'; ctx.fill();
+  /* oil barrel */
+  rr(604, 440, 112, 140, 16); ctx.fillStyle = '#5a4632'; ctx.fill();
+  ctx.fillStyle = '#6e5840'; ctx.fillRect(604, 472, 112, 12); ctx.fillRect(604, 528, 112, 12);
+  ell(660, 442, 56, 13, '#7a6448');
+  circ(692, 436, 11, '#33333e');
+  text('OIL', 660, 506, 24, '#efe6cf', 'center', 700);
+  /* signpost */
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(824, 360, 13, 190);
+  poly([[782, 368], [912, 368], [934, 384], [912, 400], [782, 400]], '#6e4a26');
+  text('LIGHTHOUSE', 850, 385, 16, '#efe6cf', 'center', 700);
+  poly([[902, 412], [772, 412], [750, 428], [772, 444], [902, 444]], '#5d3f22');
+  text('COTTAGE', 836, 429, 16, '#efe6cf', 'center', 700);
+  /* lighthouse tower behind gate */
+  poly([[1010, 470], [1046, 150], [1146, 150], [1184, 470]], '#e8e2d2');
+  ctx.save(); poly([[1010, 470], [1046, 150], [1146, 150], [1184, 470]]); ctx.clip();
+  ctx.fillStyle = '#c73e3a'; ctx.fillRect(1000, 238, 200, 62); ctx.fillRect(1000, 368, 200, 62);
+  ctx.fillStyle = 'rgba(0,0,0,.14)'; ctx.fillRect(1120, 140, 80, 340);
+  ctx.restore();
+  rr(1052, 96, 88, 58, 6); ctx.fillStyle = S.flags.lampLit ? '#ffd98a' : '#33415e'; ctx.fill();
+  ctx.strokeStyle = '#22222c'; ctx.lineWidth = 5; ctx.strokeRect(1052, 96, 88, 58);
+  poly([[1040, 98], [1152, 98], [1096, 52]], '#22222c');
+  if (S.flags.lampLit) {
+    const a = t * 0.7;
+    ctx.save(); ctx.translate(1096, 125); ctx.rotate(Math.sin(a) * 0.5 - 0.15);
+    poly([[0, 0], [-560, -90], [-560, 70]], 'rgba(255,217,138,.30)'); ctx.restore();
+  }
+  /* iron gate + fence */
+  ctx.strokeStyle = '#1e2430'; ctx.lineWidth = 7;
+  for (let x = 900; x <= 1280; x += 38) { ctx.beginPath(); ctx.moveTo(x, 470); ctx.lineTo(x, 566); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(892, 492); ctx.lineTo(1280, 492); ctx.moveTo(892, 544); ctx.lineTo(1280, 544); ctx.stroke();
+  const open = S.flags.gateOpen;
+  ctx.save(); ctx.translate(958, 0); if (open) ctx.transform(0.32, 0, -0.12, 1, 0, 0);
+  ctx.strokeStyle = '#141a26'; ctx.lineWidth = 8;
+  ctx.strokeRect(0, 330, 196, 240);
+  for (let x = 24; x < 196; x += 28) { ctx.beginPath(); ctx.moveTo(x, 330); ctx.lineTo(x, 570); ctx.stroke();
+    poly([[x - 7, 332], [x + 7, 332], [x, 306]], '#141a26'); }
+  ctx.beginPath(); ctx.moveTo(0, 410); ctx.lineTo(196, 410); ctx.moveTo(0, 500); ctx.lineTo(196, 500); ctx.stroke();
+  ctx.restore();
+  if (!open) { rr(1128, 436, 40, 48, 7); ctx.fillStyle = '#c9a24c'; ctx.fill();
+    ctx.strokeStyle = '#8a6a24'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(1148, 436, 15, Math.PI, 0); ctx.stroke(); circ(1148, 458, 6, '#5d4512'); }
+  /* fireflies sheltering from the rain near the moonflowers */
+  for (let i = 0; i < 12; i++) {
+    const fx = 120 + (i * 67) % 560 + Math.sin(t * 0.9 + i * 1.9) * 26;
+    const fy = 452 + (i * 29) % 90 + Math.cos(t * 1.2 + i * 2.4) * 12;
+    ctx.globalAlpha = 0.25 + 0.65 * Math.abs(Math.sin(t * 1.7 + i * 2.1));
+    circ(fx, fy, 2.6, '#ffe9a8');
+  }
+  ctx.globalAlpha = 1;
+  rain(t, 70, 0.32);
+}
+
+/* ----- scene: lamp room ----- */
+function sceneLamp(t) {
+  ctx.fillStyle = grad(0, 0, 0, H, [[0, '#1b2c52'], [1, '#0d1830']]);
+  ctx.fillRect(0, 0, W, FLOOR);
+  skyNight(t, 430);
+  sea(t, 372, 470, 230);
+  /* glass dome panes */
+  ctx.strokeStyle = 'rgba(20,26,40,.9)'; ctx.lineWidth = 10;
+  for (let x = 60; x <= W; x += 170) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x - 30, 470); ctx.stroke(); }
+  ctx.beginPath(); ctx.moveTo(0, 150); ctx.lineTo(W, 150); ctx.moveTo(0, 330); ctx.lineTo(W, 330); ctx.stroke();
+  ctx.strokeStyle = 'rgba(190,220,255,.14)'; ctx.lineWidth = 22;
+  ctx.beginPath(); ctx.moveTo(240, 440); ctx.lineTo(520, 40); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(880, 440); ctx.lineTo(1120, 60); ctx.stroke();
+  /* stone floor + rug ring */
+  ctx.fillStyle = grad(0, 470, 0, FLOOR, [[0, '#3a4356'], [1, '#232b3c']]);
+  ctx.fillRect(0, 470, W, FLOOR - 470);
+  ctx.strokeStyle = 'rgba(0,0,0,.3)'; ctx.lineWidth = 3;
+  for (let x = 0; x < W; x += 160) { ctx.beginPath(); ctx.moveTo(x, FLOOR); ctx.lineTo(x + 50, 470); ctx.stroke(); }
+  ell(640, 562, 300, 34, 'rgba(125,53,53,.55)');
+  /* pedestal */
+  poly([[560, 540], [596, 430], [684, 430], [720, 540]], '#2c3548');
+  ctx.fillStyle = '#39445c'; ctx.fillRect(548, 528, 184, 18);
+  /* the great lamp + Fresnel lens */
+  const lit = S.flags.lampLit;
+  if (lit) {
+    const lg = ctx.createRadialGradient(640, 330, 20, 640, 330, 520);
+    lg.addColorStop(0, 'rgba(255,205,110,.75)'); lg.addColorStop(0.4, 'rgba(255,180,80,.28)'); lg.addColorStop(1, 'rgba(255,180,80,0)');
+    ctx.fillStyle = lg; ctx.fillRect(80, 0, 1120, FLOOR);
+    const a = Math.sin(t * 0.7) * 0.45;
+    ctx.save(); ctx.translate(640, 330); ctx.rotate(a - 0.1);
+    poly([[0, 0], [-720, -110], [-720, 90]], 'rgba(255,217,138,.26)');
+    poly([[0, 0], [720, -90], [720, 110]], 'rgba(255,217,138,.18)');
+    ctx.restore();
+  }
+  for (let i = 0; i < 5; i++) {                                        // lens rings
+    const y = 252 + i * 38, wdt = 118 - Math.abs(i - 2) * 14;
+    rr(640 - wdt, y, wdt * 2, 32, 15);
+    ctx.fillStyle = lit ? `rgba(255,${196 - i * 8},96,.92)` : 'rgba(120,150,190,.55)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(30,36,52,.65)'; ctx.lineWidth = 3; ctx.stroke();
+  }
+  ell(640, 330, 34, 62, lit ? '#fff3cf' : '#5a6c8c');
+  if (lit) ell(640, 336, 15, 34 + Math.sin(t * 9) * 3, '#ffffff');
+  poly([[540, 252], [740, 252], [700, 206], [580, 206]], '#22222c');   // cap
+  circ(640, 198, 13, '#c9a24c');
+  ctx.fillStyle = '#22222c'; ctx.fillRect(556, 428, 168, 16);
+  /* oil gauge */
+  rr(742, 360, 26, 96, 8); ctx.fillStyle = '#1c2434'; ctx.fill();
+  const lvl = S.flags.lampOiled || lit ? 0.92 : 0.08;
+  rr(747, 360 + 92 * (1 - lvl), 16, 92 * lvl, 5); ctx.fillStyle = '#e8b64c'; ctx.fill();
+  text('OIL', 755, 472, 14, '#dfe9ff', 'center', 700);
+  /* lens mechanism + crank */
+  rr(846, 408, 150, 128, 12); ctx.fillStyle = '#2c3548'; ctx.fill();
+  circ(892, 462, 34, '#c9a24c'); circ(892, 462, 13, '#8a6a24');
+  for (let i = 0; i < 8; i++) { const a = i / 8 * Math.PI * 2 + (lit ? t * 0.7 : 0);
+    circ(892 + Math.cos(a) * 34, 462 + Math.sin(a) * 34, 8, '#a8842f'); }
+  circ(956, 500, 22, '#8a94a8'); circ(956, 500, 8, '#4a5468');
+  if (S.flags.crankIn) {
+    const a = lit ? t * 0.7 : 0.7;
+    ctx.strokeStyle = '#5a3a22'; ctx.lineWidth = 11; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(956, 500);
+    ctx.lineTo(956 + Math.cos(a) * 52, 500 + Math.sin(a) * 52); ctx.stroke();
+    circ(956 + Math.cos(a) * 58, 500 + Math.sin(a) * 58, 13, '#7a4a2a');
+  } else { circ(956, 500, 10, '#1c2434'); text('?', 956, 500, 18, '#ffd98a', 'center', 700); }
+  /* logbook desk */
+  ctx.fillStyle = '#4a3220'; ctx.fillRect(196, 470, 168, 16);
+  ctx.fillStyle = '#3c2a18'; ctx.fillRect(212, 486, 14, 70); ctx.fillRect(334, 486, 14, 70);
+  rr(228, 430, 108, 42, 5); ctx.fillStyle = '#274a63'; ctx.fill();
+  ctx.fillStyle = '#efe6cf'; ctx.fillRect(236, 437, 92, 28);
+  text('OIL·TRIM', 282, 446, 13, '#274a63', 'center', 700);
+  text('LIGHT·TURN', 282, 460, 13, '#274a63', 'center', 700);
+  /* stairs */
+  for (let i = 0; i < 5; i++) { ctx.fillStyle = i % 2 ? '#39445c' : '#2c3548';
+    ctx.fillRect(1096 + i * 34, 470 + i * 24, 190 - i * 34, 24); }
+  ctx.strokeStyle = '#c9a24c'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(1090, 452); ctx.lineTo(1272, 566); ctx.stroke();
+  text('↓', 1180, 420, 34, '#ffd98a', 'center', 700);
+  rain(t, 34, 0.18);
+}
+
+/* ----- ending ----- */
+function sceneEnd(t) {
+  ctx.fillStyle = grad(0, 0, 0, H, [[0, '#2c3a63'], [0.45, '#7a5a72'], [0.72, '#e8906a'], [1, '#f7c98a']]);
+  ctx.fillRect(0, 0, W, H);
+  circ(640, 470, 74, '#ffe9b8');
+  const sg = ctx.createRadialGradient(640, 470, 30, 640, 470, 420);
+  sg.addColorStop(0, 'rgba(255,220,160,.8)'); sg.addColorStop(1, 'rgba(255,220,160,0)');
+  ctx.fillStyle = sg; ctx.fillRect(180, 40, 920, 680);
+  sea(t, 486, 640, 880);
+  poly([[0, 640], [520, 560], [900, 610], [1280, 570], [1280, H], [0, H]], '#22352c');
+  /* lighthouse with sweeping beam */
+  poly([[196, 640], [232, 330], [316, 330], [356, 640]], '#efe8da');
+  ctx.save(); poly([[196, 640], [232, 330], [316, 330], [356, 640]]); ctx.clip();
+  ctx.fillStyle = '#c73e3a'; ctx.fillRect(190, 420, 180, 66); ctx.fillRect(190, 548, 180, 66); ctx.restore();
+  rr(238, 276, 72, 56, 6); ctx.fillStyle = '#ffd98a'; ctx.fill();
+  ctx.strokeStyle = '#22222c'; ctx.lineWidth = 5; ctx.strokeRect(238, 276, 72, 56);
+  poly([[226, 278], [322, 278], [274, 230]], '#22222c');
+  ctx.save(); ctx.translate(274, 304); ctx.rotate(Math.sin(t * 0.6) * 0.34 - 0.06);
+  poly([[0, 0], [900, -120], [900, 130]], 'rgba(255,230,170,.32)'); ctx.restore();
+  drawCat(470, 648, t, 1.15);
+}
+
+/* ---------- inventory icons ---------- */
+function drawItemIcon(item, x, y, s) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s || 1, s || 1);
+  if (item === 'matches') {
+    rr(-20, -13, 40, 26, 4); ctx.fillStyle = '#c73e3a'; ctx.fill();
+    rr(-20, -13, 40, 9, 4); ctx.fillStyle = '#8c2b28'; ctx.fill();
+    ctx.strokeStyle = '#f2d492'; ctx.lineWidth = 3;
+    for (const dx of [-9, 0, 9]) { ctx.beginPath(); ctx.moveTo(dx, 9); ctx.lineTo(dx, -4); ctx.stroke(); circ(dx, -7, 3.4, '#f7b733'); }
+  } else if (item === 'oilcan' || item === 'oilfull') {
+    poly([[-15, 16], [-12, -8], [8, -8], [15, 16]], item === 'oilfull' ? '#c9862f' : '#7a8494');
+    poly([[8, -8], [24, -20], [28, -15], [14, -2]], '#5a6474');
+    ctx.strokeStyle = '#4a5468'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(-14, 2, 9, Math.PI * 0.5, Math.PI * 1.5); ctx.stroke();
+    circ(-2, 4, 6, item === 'oilfull' ? '#ffd98a' : '#aab4c4');
+  } else if (item === 'gatekey') {
+    ctx.strokeStyle = '#e8b64c'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    circ(-12, -8, 10); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-5, -1); ctx.lineTo(18, 16); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(10, 9); ctx.lineTo(18, 4); ctx.moveTo(16, 15); ctx.lineTo(24, 10); ctx.stroke();
+  } else if (item === 'scissors') {
+    ctx.strokeStyle = '#c7d2e2'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-14, 14); ctx.lineTo(18, -16); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(14, 14); ctx.lineTo(-18, -16); ctx.stroke();
+    ctx.strokeStyle = '#c73e3a'; ctx.lineWidth = 4;
+    circ(-16, 17, 7); ctx.stroke(); circ(16, 17, 7); ctx.stroke();
+    circ(0, 0, 3.4, '#e8b64c');
+  } else if (item === 'crank') {
+    ctx.strokeStyle = '#7a4a2a'; ctx.lineWidth = 8; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-18, 14); ctx.lineTo(2, -4); ctx.lineTo(16, -4); ctx.stroke();
+    circ(-18, 14, 8, '#c9a24c'); circ(20, -4, 9, '#5a3a22');
+  } else if (item === 'moonflower') {
+    ctx.strokeStyle = '#3f6b4a'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(0, 20); ctx.quadraticCurveTo(4, 4, 0, -6); ctx.stroke();
+    for (let p = 0; p < 5; p++) { const a = p / 5 * Math.PI * 2;
+      ell(Math.cos(a) * 10, -12 + Math.sin(a) * 10, 8, 5.5, '#cfe6ff', a); }
+    circ(0, -12, 4.5, '#fff6d8');
+  }
+  ctx.restore();
+}
+
+/* ---------- HUD: objective, dialogue, inventory ---------- */
+function drawHUD(t) {
+  /* objective pill */
+  rr(16, 14, 560, 42, 21); ctx.fillStyle = 'rgba(10,16,32,.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,.5)'; ctx.lineWidth = 1.6; ctx.stroke();
+  circ(42, 35, 9, '#ffd98a'); ell(42, 35, 4, 6, '#fff3cf');
+  text(objective(), 62, 36, 17.5, '#f2e9d8', 'left', 600);
+  text('Score ' + S.score, 1010, 36, 18, '#ffd98a', 'right', 700);
+  rr(1136, 14, 80, 40, 12); ctx.fillStyle = 'rgba(10,16,32,.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(255,217,138,.5)'; ctx.stroke();
+  text('? Hint', 1176, 35, 17, '#f2e9d8', 'center', 700);
+  rr(1224, 14, 42, 40, 12); ctx.fillStyle = 'rgba(10,16,32,.72)'; ctx.fill(); ctx.stroke();
+  text(muted ? '✕' : '♪', 1245, 35, 19, '#f2e9d8', 'center', 700);
+  /* hotspot hover label + glow */
+  if (S.hover && S.mode === 'play') {
+    const h = S.hover, pulse = 0.5 + 0.5 * Math.sin(t * 6);
+    rr(h[2], h[3], h[4], h[5], 14);
+    ctx.strokeStyle = `rgba(255,217,138,${0.45 + pulse * 0.4})`; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = `rgba(255,217,138,${0.05 + pulse * 0.05})`; ctx.fill();
+    const label = (S.selected ? ITEMS[S.selected].name + ' → ' : '') + h[1];
+    ctx.font = '700 19px Georgia, serif';
+    const wdt = ctx.measureText(label).width + 34;
+    const lx = clamp(S.mouse.x - wdt / 2, 8, W - wdt - 8), ly = clamp(S.mouse.y - 52, 64, FLOOR - 30);
+    rr(lx, ly, wdt, 36, 18); ctx.fillStyle = 'rgba(10,16,32,.88)'; ctx.fill();
+    ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 1.6; ctx.stroke();
+    text(label, lx + wdt / 2, ly + 19, 19, '#ffe9b8', 'center', 700);
+  }
+  /* hint sparkles on the next useful hotspot */
+  if (performance.now() - S.hintPulse < 2600 && S.mode === 'play') {
+    for (const h of HOTSPOTS[S.scene] || []) {
+      for (let i = 0; i < 3; i++) {
+        const sx = h[2] + h[4] / 2 + Math.sin(t * 3 + i * 2.1) * h[4] * 0.3;
+        const sy = h[3] + 14 + Math.cos(t * 2.6 + i * 1.7) * 8;
+        text('✦', sx, sy, 17, 'rgba(255,233,184,.85)', 'center', 700);
+      }
+    }
+  }
+  /* dialogue box */
+  ctx.fillStyle = grad(0, FLOOR, 0, H, [[0, '#141d33'], [1, '#0c1324']]);
+  ctx.fillRect(0, FLOOR, W, H - FLOOR);
+  ctx.fillStyle = '#c9a24c'; ctx.fillRect(0, FLOOR, W, 3);
+  if (S.say) {
+    circ(58, FLOOR + 34, 27, S.say.who === 'Nara' ? '#3d3a4a' : S.say.who === 'Hint' ? '#274a63' : '#14666b');
+    ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.arc(58, FLOOR + 34, 27, 0, 7); ctx.stroke();
+    if (S.say.who === 'Nara') { poly([[40, FLOOR + 18], [46, FLOOR + 2], [56, FLOOR + 16]], '#3d3a4a');
+      poly([[62, FLOOR + 16], [72, FLOOR + 2], [76, FLOOR + 20]], '#3d3a4a');
+      ell(50, FLOOR + 32, 3.4, 5, '#ffd98a'); ell(66, FLOOR + 32, 3.4, 5, '#ffd98a'); }
+    else text(S.say.who === 'Hint' ? '?' : 'M', 58, FLOOR + 36, 26, '#ffe9b8', 'center', 700);
+    text(S.say.who, 100, FLOOR + 20, 18, '#ffd98a', 'left', 700);
+    wrapText(S.say.line, 100, FLOOR + 46, 592, 23, 19, '#f2e9d8');
+  }
+  /* inventory strip, right of the dialogue so the two never collide */
+  ctx.strokeStyle = 'rgba(201,162,76,.35)'; ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.moveTo(708, FLOOR + 14); ctx.lineTo(708, H - 12); ctx.stroke();
+  text('INVENTORY', 724, INV_Y - 14, 13, 'rgba(223,233,255,.75)', 'left', 700, 'Verdana, sans-serif');
+  text(S.selected ? 'Using: ' + ITEMS[S.selected].name + ' — click a hotspot (Esc cancels)'
+       : S.inv.length ? 'Click an item, then a hotspot' : 'Pockets empty — explore!',
+    1156, INV_Y - 14, 14.5, S.selected ? '#ffe9b8' : 'rgba(223,233,255,.7)', 'right', 600);
+  for (let i = 0; i < 6; i++) {
+    const x = 724 + i * 72;
+    rr(x, INV_Y, 64, INV_H, 10);
+    ctx.fillStyle = 'rgba(255,255,255,.06)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(201,162,76,.45)'; ctx.lineWidth = 1.6; ctx.stroke();
+    const item = S.inv[i];
+    if (item) {
+      if (S.selected === item) { rr(x, INV_Y, 64, INV_H, 10);
+        ctx.fillStyle = 'rgba(255,217,138,.22)'; ctx.fill();
+        ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 3; ctx.stroke(); }
+      drawItemIcon(item, x + 32, INV_Y + 24, 0.92);
+      text(ITEMS[item].name.split(' ')[0], x + 32, INV_Y + 48, 11.5, '#f2e9d8', 'center', 700, 'Verdana, sans-serif');
+      text(String(i + 1), x + 10, INV_Y + 11, 11, 'rgba(223,233,255,.8)', 'center', 700, 'Verdana, sans-serif');
+    }
+  }
+  /* toast */
+  if (S.toast && performance.now() - S.toast.at < 2200) {
+    const age = (performance.now() - S.toast.at) / 2200;
+    ctx.globalAlpha = 1 - age * age;
+    rr(540, 84 - age * 26, 200, 40, 20); ctx.fillStyle = 'rgba(20,102,107,.92)'; ctx.fill();
+    text(S.toast.text, 640, 105 - age * 26, 19, '#eafff2', 'center', 700);
+    ctx.globalAlpha = 1;
+  }
+  /* dialogue choices */
+  for (const r of choiceRects()) {
+    const hot = S.mouse.x >= r.x && S.mouse.x <= r.x + r.w && S.mouse.y >= r.y && S.mouse.y <= r.y + r.h;
+    rr(r.x, r.y, r.w, r.h, 19);
+    ctx.fillStyle = hot ? 'rgba(20,102,107,.95)' : 'rgba(10,16,32,.9)'; ctx.fill();
+    ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 1.8; ctx.stroke();
+    text(r.c.label, r.x + r.w / 2, r.y + 20, 18, '#f2e9d8', 'center', 600);
+  }
+}
+function drawTitle(t) {
+  skyNight(t, 470); sea(t, 430, 600, 300);
+  poly([[0, 640], [480, 560], [1280, 600], [1280, H], [0, H]], '#22352c');
+  poly([[930, 640], [962, 300], [1036, 300], [1072, 640]], '#efe8da');
+  ctx.save(); poly([[930, 640], [962, 300], [1036, 300], [1072, 640]]); ctx.clip();
+  ctx.fillStyle = '#c73e3a'; ctx.fillRect(920, 392, 170, 58); ctx.fillRect(920, 512, 170, 58); ctx.restore();
+  rr(968, 248, 62, 54, 6); ctx.fillStyle = '#33415e'; ctx.fill();
+  ctx.strokeStyle = '#22222c'; ctx.lineWidth = 5; ctx.strokeRect(968, 248, 62, 54);
+  poly([[956, 250], [1042, 250], [999, 204]], '#22222c');
+  ctx.fillStyle = 'rgba(8,12,26,.45)'; ctx.fillRect(0, 0, W, H);
+  text('THE LANTERN KEEPER’S', 640, 150, 58, '#ffe9b8', 'center', 700);
+  text('LAST NIGHT', 640, 222, 92, '#ffd98a', 'center', 700);
+  text('A point-and-click adventure · one storm, one lamp, one ship', 640, 292, 23, '#dfe9ff', 'center', 500);
+  wrapText('The lighthouse has gone dark and the mail ship is threading the rocks. ' +
+    'Explore the cottage and the cliff path, gather what a keeper needs, and relight the lamp: oil, trim, light, turn.',
+    390, 348, 500, 27, 19, '#f2e9d8');
+  const hot = S.mouse.x > 490 && S.mouse.x < 790 && S.mouse.y > 470 && S.mouse.y < 536;
+  rr(490, 470, 300, 66, 33); ctx.fillStyle = hot ? '#187a80' : '#14666b'; ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.4; ctx.stroke();
+  text('▶  Begin the night', 640, 504, 27, '#ffffff', 'center', 700);
+  text('Click hotspots to explore · click an item, then a hotspot, to use it · H = hint · M = mute',
+    640, 580, 17, 'rgba(223,233,255,.85)', 'center', 500, 'Verdana, sans-serif');
+  S.mira.x = 272; S.mira.tx = 272; drawMira(t);
+  drawCat(382, 610, t, 1.1);
+}
+function drawEnd(t) {
+  sceneEnd(t);
+  ctx.fillStyle = 'rgba(10,14,30,.38)'; ctx.fillRect(0, 0, W, H);
+  text('THE LIGHT HOLDS', 640, 120, 64, '#fff3cf', 'center', 700);
+  wrapText('The beam turns, the mail ship threads the rocks, and her horn sounds twice — thank you, keeper. ' +
+    'Mira hangs up her scarf as dawn gilds the cliff. Nara, unimpressed, requests breakfast.',
+    370, 196, 540, 28, 20, '#ffffff');
+  const mins = Math.max(1, Math.round((S.endAt - S.startedAt) / 60000));
+  rr(440, 330, 400, 150, 18); ctx.fillStyle = 'rgba(10,16,32,.78)'; ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2; ctx.stroke();
+  text('Score  ' + S.score, 640, 368, 30, '#ffd98a', 'center', 700);
+  text(S.moves + ' actions · about ' + mins + ' min · ' + (S.flags.catGift ? 'Nara got her moonflower ✦' : 'Nara is still waiting for a flower'),
+    640, 410, 18, '#f2e9d8', 'center', 500);
+  text(S.score >= 190 ? 'Rank: Keeper of the Light' : S.score >= 150 ? 'Rank: Steady Hand' : 'Rank: Apprentice, Promising',
+    640, 446, 20, '#ffe9b8', 'center', 700);
+  const hot = S.mouse.x > 490 && S.mouse.x < 790 && S.mouse.y > 560 && S.mouse.y < 622;
+  rr(490, 560, 300, 62, 31); ctx.fillStyle = hot ? '#187a80' : '#14666b'; ctx.fill();
+  ctx.strokeStyle = '#ffd98a'; ctx.lineWidth = 2.4; ctx.stroke();
+  text('↺  Play again', 640, 592, 26, '#ffffff', 'center', 700);
+  S.mira.x = 372; S.mira.tx = 372; drawMira(t);
+}
+
+/* ---------- screenshot states (real renders of this same code) ---------- */
+if (SHOT === 'cottage') {
+  S.inv = ['matches', 'oilcan']; S.mira.x = 640; S.mira.tx = 640; S.score = 25;
+  say('Mira', 'Matches and the oil can — a keeper’s pockets, filling up. Now: fill the can, find the key, mind the cat.');
+} else if (SHOT === 'cliff') {
+  S.scene = 'cliff'; S.inv = ['matches', 'oilfull', 'gatekey', 'scissors'];
+  S.mira.x = 548; S.mira.tx = 548; S.score = 85;
+  say('Mira', 'Full oil can, brass key, wick scissors. The gate is next — and the ship is not waiting.');
+} else if (SHOT === 'lamp') {
+  S.scene = 'lamp'; S.inv = ['matches', 'scissors', 'crank'];
+  S.flags.lampOiled = true; S.flags.wickTrimmed = true; S.flags.lampLit = true; S.flags.gateOpen = true;
+  S.mira.x = 470; S.mira.tx = 470; S.score = 145;
+  say('Mira', 'It catches! Gold light floods the lamp room. Now fit the crank and turn the lens!');
+} else if (SHOT === 'end') {
+  S.mode = 'end'; S.scene = 'end'; S.score = 215; S.moves = 23;
+  S.flags.catGift = true; S.endAt = S.startedAt + 8 * 60000;
+}
+
+/* ---------- main loop ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const t = SHOT ? 12.35 : now / 1000;
+  /* walking */
+  const m = S.mira;
+  if (S.mode === 'play' && Math.abs(m.tx - m.x) > 3) {
+    m.dir = m.tx > m.x ? 1 : -1;
+    m.x += m.dir * Math.min(Math.abs(m.tx - m.x), 340 * dt);
+    if (Math.abs(m.tx - m.x) <= 3 && m.onArrive) { const fn = m.onArrive; m.onArrive = null; fn(); }
+  }
+  /* scene fade */
+  if (S.fadeTo) {
+    S.fade += dt * 3.2;
+    if (S.fade >= 1 && S.fadeTo) {
+      S.scene = S.fadeTo.scene; m.x = S.fadeTo.x; m.tx = S.fadeTo.x;
+      m.dir = S.fadeTo.x < 640 ? 1 : -1; S.fadeTo = null;
+    }
+  } else if (S.fade > 0) S.fade = Math.max(0, S.fade - dt * 3.2);
+
+  if (S.mode === 'title') drawTitle(t);
+  else if (S.mode === 'end') drawEnd(t);
+  else {
+    if (S.scene === 'cottage') sceneCottage(t);
+    else if (S.scene === 'cliff') sceneCliff(t);
+    else if (S.scene === 'lamp') sceneLamp(t);
+    drawMira(t);
+    drawHUD(t);
+  }
+  if (S.fade > 0) { ctx.fillStyle = `rgba(5,8,18,${clamp(S.fade, 0, 1)})`; ctx.fillRect(0, 0, W, H); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+cv.focus();
+</script>
+</body>
+</html>
